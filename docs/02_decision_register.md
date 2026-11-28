@@ -1,170 +1,139 @@
-# Decision register draft
+# Decision register: the 13 decisions
 
-This document records the decisions we will encode in the engine and conversation layer. It is intentionally written as a draft: some values are fixed by the data and the brief, and a few remain provisional until the working code and scenario run prove them in practice.
+Final answers for the production platform (PostgreSQL, FastAPI, LangGraph agent, four portals). Each has the answer, the reason, the trade-off and the evidence you can run or read. The earlier prototype-era draft is kept in [02_decision_register_prototype_draft.md](02_decision_register_prototype_draft.md); build decisions are numbered in [DECISIONS.md](DECISIONS.md) (cited as "D#" below).
+
+Three states are never mixed up: **an option** (shown, reserves nothing), **a hold** (15 minutes, non-binding, one per shipment) and **a booking** (`CONFIRMED`, the only promise). The model only reads text; capacity is decided by code and PostgreSQL.
+
+---
 
 ## 1. What must we collect before showing options?
 
-Answer: Before we call the slot search, we need three things: a resolved shipment, a usable current ETA, and any explicit constraint the driver gave (for example, a latest unload finish time or a leave-by time). We do not ask for any fact the backend already knows, such as required dock type, weight, priority, or facility rules.
+**Answer.** Three things: which shipment, a usable new ETA, and any limit the driver states (the latest time unloading must finish). If the driver says "2 hours late" the bot asks whether that is repair time or total delay, because only the total changes the ETA. It never asks for anything the database already knows: dock type, weight, temperature need, priority, facility rules.
 
-Reason: The brief’s separation between “ask the driver” and “check the backend” is explicit. Asking the driver for a fact the database already stores creates friction and can lead to inconsistent choices.
+**Reason.** Asking a driver for stored facts adds friction and invites inconsistent answers; guessing the missing three produces a slot that is wrong.
 
-Trade-off: This reduces clarification turns, but it requires the system to trust the DB as the source of truth for capacity metadata and route logic.
+**Trade-off.** Up to four short turns before options appear, and the system must trust its own master data.
 
-Evidence to produce: scenario transcripts showing the driver receives only missing-fact requests, not backend facts; query evidence from `shipments`, `docks`, `facilities`, and `facility_rules` for the same shipment context.
+**Evidence.** `docs/SCENARIO_RUN.md` (Act 1); `backend/tests/test_m8_agent.py::test_delay_conversation_english_end_to_end`, `::test_options_never_start_before_the_drivers_new_eta`; the same flow in Hindi and Telugu tests.
 
-Status: Fixed.
+## 2. How does a conversation bind to the right driver, shipment and appointment?
 
-## 2. How does a conversation bind to the right driver, shipment, and appointment?
+**Answer.** The driver is the verified WhatsApp number, never anything typed. One active shipment binds automatically; two or more make the bot ask with a list and then resume the driver's original message. A cancelled or completed shipment is reported, never worked on. Conversation state is checkpointed per thread, so it survives restarts.
 
-Answer: We bind by chat thread to `driver_id`, and then resolve to a single `shipment_id` before any tool call that needs one. If a driver has more than one active shipment and the thread does not already name which one, we ask the driver instead of guessing, and we store the answer back on `chat_threads.shipment_id`.
+**Reason.** Audit issue D: `DRV003`, `DRV004`, `DRV006` and `DRV007` each have two active shipments; guessing would change the wrong load. Identity from message text is an attack surface.
 
-Reason: The snapshot contains drivers with multiple active shipments. Guessing would create wrong-load reasoning and hidden wrong-slot offers.
+**Trade-off.** One extra tap for drivers with two loads.
 
-Trade-off: More clarification turns when the thread is ambiguous, but far lower risk of wrong bookings or rebooking the wrong load.
+**Evidence.** `sql/audit/04_drivers_with_multiple_active_shipments.sql`; `test_two_active_shipments_ask_with_a_list_then_continue`, `test_message_cannot_make_the_bot_act_for_another_driver`, `test_cancelled_shipment_is_reported_not_worked_on`; D67, D71, D73.
 
-Evidence to produce: audit query for drivers with >1 active shipment, plus scenario replay for THR010 / DRV004 showing the clarification request instead of a guessed assignment.
+## 3. How do we set the revised ETA, and how sure are we?
 
-Status: Fixed.
+**Answer.** The declared ETA is planned ETA plus the delay, or the time the driver states, stored as a new `eta_updates` row (history is never overwritten) with source `DRIVER_DECLARED`. A clear figure is `MEDIUM` confidence; a vague or relative answer is `LOW` and flagged for human review. The effective ETA is the latest update; a range uses its upper bound. The sweeper flags ETAs that have gone stale.
 
-## 3. How do we set the revised ETA and how sure are we?
+**Reason.** There is no GPS. A system that treats a declaration as fact will over-promise; recording the source and confidence lets a coordinator judge it.
 
-Answer: Every revised ETA is recorded as a new row in `eta_updates` with explicit source and confidence. We treat a clean clock time as higher confidence, a delay in minutes as medium confidence, and a vague “repair time” or “late by X” phrasing as lower confidence until the driver clarifies the meaning. We update `shipments.latest_eta_ts` in the same transaction so it stays aligned with the effective ETA view.
+**Trade-off.** Declared ETAs can be wrong or optimistic; LOW-confidence cases create review work.
 
-Reason: The data and brief distinguish “repair time” from “arrival change.” A vague message can mean either a new arrival time or a delay while the vehicle is still moving.
-
-Trade-off: Lower-confidence ETA values can lead to fewer or more conservative recommended slots, but they avoid pretending the ETA is certain when it is not.
-
-Evidence to produce: `v_latest_eta` query and scenario traces for the ambiguous delay cases, including THR003 and THR010.
-
-Status: Provisional until the scenario run proves the confidence logic in practice.
+**Evidence.** `test_repair_time_is_vague_low_confidence_and_flagged_for_review`; `sql/audit/05_conflicting_eta_sources.sql`; D39, D42, D75.
 
 ## 4. What makes a slot feasible for a shipment?
 
-Answer: A slot is feasible only if all of the following are true: the slot is still `OPEN` in the current capacity model, not blocked by a live maintenance/breakdown/capacity event, not already occupied by a live booking, dock compatibility matches the shipment’s required dock type and refrigeration requirement, vehicle weight stays within the dock limit, and the slot does not violate the facility’s hard operating rules or the driver’s stated latest finish time.
+**Answer.** All of these, checked in the scheduling service: dock type matches (reefer for temperature-controlled, heavy for heavy loads); vehicle weight within the dock limit; the facility is open; no live dock event (breakdown, maintenance, capacity cut) overlaps; effective-dated facility rules pass; the slot is open and not claimed; it starts no earlier than the driver's ETA; enough consecutive windows exist for the unload time. Starts after 21:00 are allowed only with planner confirmation.
 
-Reason: “Available” in the SQL view means only one part of feasibility. A slot can be technically open but still wrong for the load, outside hours, or blocked by a facility rule.
+**Reason.** Audit issues A and F: the data shows slots overlapping a dock breakdown (`SLOT-JAI-030`) and nothing in the schema stops a heavy or chilled load landing on the wrong dock.
 
-Trade-off: This is conservative. It may shrink the option set and increase escalations, but it prevents false promises and silent rule violations.
+**Trade-off.** More rejections than a lenient system, each with a stated reason.
 
-Evidence to produce: feasibility queries and test cases for reefer-only loads, heavy-dock loads, and blocked slots; scenario run proving a zero-feasible-slot branch escalates rather than inventing a slot.
+**Evidence.** `sql/audit/01_*.sql`, `06_*.sql`; `backend/tests/test_m4_unit.py`, `test_m4_engine.py`; D5, D33, D37.
 
-Status: Fixed.
+## 5. What does "available" mean while another driver is deciding?
 
-## 5. What does “available” mean while another driver is deciding?
+**Answer.** Showing an option reserves nothing. When a driver picks one, the slot is claimed by a 15-minute hold (hard cap 60 minutes in total). While held, it is unavailable to everyone else; when the hold expires it is released by the sweeper, or inline by whoever wants it next.
 
-Answer: We model three explicit states: shown, held, and confirmed. Shown is read-only and does not reserve anything. Held is the short-lived reservation created by a valid booking request with TTL. Confirmed is the final commitment. The slot must be re-checked at commit time; a slot offered earlier is not trusted merely because it was shown.
+**Reason.** Otherwise two drivers are promised the same dock, or a slot stays blocked by someone who has gone quiet.
 
-Reason: The brief specifically states that showing ≠ holding ≠ confirming. A slot shown to one driver must not become a hidden reservation.
+**Trade-off.** A coordinator who is slow loses the slot for the driver; mitigated by hold extension (up to the cap).
 
-Trade-off: Re-checking means a slot can disappear between show and confirm. That is correct, and it is a failure-safe behavior.
+**Evidence.** `docs/INTEGRITY_PROOF.md` (sweep-versus-approve rounds); D34, D35, D55.
 
-Evidence to produce: tests for stale option rejection and expiry, and the concurrency proof showing all losers receive a clean “unavailable” response with alternatives.
+## 6. When does an option become a hold, a request, a reservation or a confirmed booking?
 
-Status: Implemented with a configurable 5-minute default (`HOLD_TTL_MINUTES`); the expiry regression test verifies release at the TTL boundary.
+**Answer.** Option: read-only list. Driver picks: a hold plus an approval request for the coordinator, with the message "NOT confirmed yet". Coordinator approves: the appointment becomes `CONFIRMED`, and only then is the driver promised the slot. For late-evening starts the appointment is `PENDING_CONFIRMATION` until a planner confirms, and the driver keeps the old slot meanwhile. The bot can never confirm; if a coordinator suggests another slot, the driver's "yes" is executed by the booking service.
 
-## 6. When does an option become a hold, request, reservation, or confirmed booking?
+**Reason.** Audit issue C: pending rows are holds, not promises. Separating the states removes the stale-promise failure.
 
-Answer: A shown option is read-only. A hold is created only when the engine writes a transactionally safe booking request or active appointment state. A confirmed booking is final only after re-validation and commit. If a facility rule or manual-approval rule applies, the system keeps that outcome in a pending or escalated state instead of silently approving it.
+**Trade-off.** One human step per change; that is the intended control point.
 
-Reason: The brief emphasizes that the LLM is not the source of truth and that decisions must live in Python/SQLite logic, not in prompt behavior.
-
-Trade-off: This slows down the interaction and makes more explicit states than a naive “one click = booked” flow; the benefit is correct accountability and safe concurrency.
-
-Evidence to produce: engine-level tests for hold → confirm → release and for stale confirmation refusal.
-
-Status: Fixed.
+**Evidence.** `docs/SCENARIO_RUN.md` (Acts 2 and 3); `test_driver_accepts_a_suggested_slot_booking_service_confirms`; D34, D36, D37, D72.
 
 ## 7. How do we order simultaneous requests when capacity is short?
 
-Answer: We separate slot races from facility dispatch suggestions. For one slot, the first valid transaction wins and the database uniqueness rule prevents a second live allocation. Driver-facing feasible slots are ordered by time and dock code, not shipment priority. The separate facility scheduling helper applies priority weights with deterministic timing tie-breakers; it does not reserve capacity.
+**Answer.** Two separate layers.
+**(a) A race for one slot** is decided by the database, not by priority: the first valid transaction wins (slot rows locked `FOR UPDATE` in id order, then `UNIQUE(slot_id) WHERE active` on claims); every other caller gets a clean `SLOT_TAKEN` and fresh options.
+**(b) Open requests competing for the same slot** are ranked by a pure function: a truck already unloading is fixed first; then a score of priority x1000, lost existing appointment x100, waiting hours x10, earlier start x1 (weights tunable in settings); an exact tie is flagged to a human. A coordinator may choose a different winner only with a written reason of at least 10 characters, stored on the request and in the audit log. Options shown to a driver are ordered approval-free first, earliest start, least spare time, then dock code.
 
-Reason: The brief requires deterministic, business-reasonable ranking while also proving no double-booking under concurrency. These are different problems and must not be conflated.
+**Reason.** A fair-sounding priority rule must not be able to create a double booking, so integrity (a) is enforced below the application and policy (b) sits above it.
 
-Trade-off: The conversation flow does not currently arbitrate simultaneous requests by priority; a valid transaction can win the specific slot race. Priority applies only to the separate schedule proposal, so operations must not treat it as a reservation.
+**Trade-off.** In a true race a lower-priority driver can win the slot; the coordinator layer is where priority is applied before holds are approved.
 
-Evidence to produce: concurrency proof for slot-level integrity. The Phase 6 conversation scenario does not evaluate priority ordering; the scheduler helper is a separate proposal and needs its own focused scenario evidence.
-
-Status: Implemented in the facility scheduling helper; priority weights are explicit. Not applied to the driver's time-ordered options.
+**Evidence.** `docs/INTEGRITY_PROOF.md`; `backend/tests/test_m6_a.py` (competing ranking and override); D35, D38, D59.
 
 ## 8. What is the scheduling objective for a facility-level tool?
 
-Answer: The facility scheduling helper is a non-binding proposal. It selects the earliest feasible dock start; for equal starts it prefers higher priority, then earlier ETA and shipment ID. In-progress unloads remain fixed. It compares priority-weighted waiting minutes (`wait × priority weight`), total and average waiting, and missed appointments as separate scorecard measures.
+**Answer.** A proposal-only optimiser compares the current plan, first-come-first-served, and earliest feasible start (priority breaks ties). It reports waiting time, priority-weighted waiting and missed appointments separately, and never writes a booking; applying a move is a separate action through the booking service. Unloads in progress stay fixed.
 
-Reason: The brief says to start with simple rules and only use a heavier solver if it is justified. The required comparison has only three movable shipments once the in-progress unload is fixed. The greedy rule ties the FCFS scorecard in this case, so there is no evidence that a heavier optimizer would improve the result.
+**Reason.** Start with explainable rules; a heavier solver is justified only if it beats them. On the original four-shipment case the rule tied FCFS, so no solver was built.
 
-Trade-off: It is explainable but not globally optimal; the current case does not show improvement over FCFS. Separate scorecard values avoid hiding business trade-offs inside a made-up composite weight.
+**Trade-off.** Not globally optimal.
 
-Evidence: `scenarios/phase8_scheduler_comparison.md` and `.json` compare the requested four shipments against FCFS and show SHP1002 fixed at dock D2 until its estimated finish.
+**Evidence.** `scenarios/phase8_scheduler_comparison.md`; `backend/tests/test_m9_analytics.py` (proposal leaves appointments, claims, holds and audit rows unchanged); `GET /api/v1/insights/optimiser/proposal`.
 
-Status: Implemented as a simple greedy proposal and compared with FCFS on the required snapshot case. The proposal does not write bookings; broader facility scenarios remain outstanding.
+## 9. How do we handle stale options, cancellations, duplicate messages and retries?
 
-## 9. How do we handle stale options, cancellations, duplicate messages, and retries?
+**Answer.** Stale: every choice is re-validated at hold time; a taken slot returns `SLOT_TAKEN`, an infeasible one `SLOT_UNAVAILABLE`, and the bot says so and refreshes the list. Cancellations: a booked shipment cannot be cancelled until its slot is released through the booking service, and cancelling frees the claim. Duplicates: WhatsApp message ids are unique, so a redelivered webhook is ignored. Retries: a repeated `Idempotency-Key` replays the first response for 24 hours, and repeating the same hold is idempotent.
 
-Answer: The conversation re-checks availability before taking an offered slot, and the engine's atomic hold can still reject a race loser. Cancels are retained as historical appointment records. The conversation suppresses identical driver text in the same thread for a five-minute simulated-time window. This is message deduplication, not full booking-request idempotency: the structured wrapper's request ID is not persisted as a retry key.
+**Reason.** Audit issues G and I: duplicate and retried messages are real in the data, and uniqueness constraints do not cover ambiguous conversations.
 
-Reason: The brief explicitly calls out duplicate chat messages and stale options as first-class operational hazards.
+**Trade-off.** Extra bookkeeping per request.
 
-Trade-off: Deduping reduces noise and prevents accidental rebooking, but it requires explicit handling of retries and careful message provenance metadata.
-
-Evidence to produce: the scenario demonstrates an option becoming unavailable and being refreshed; a dedicated duplicate-message and booking-retry test is still outstanding.
-
-Status: Fixed.
+**Evidence.** `test_option_taken_by_someone_else_is_refreshed_not_promised`; `backend/tests/test_m8_whatsapp.py` (dedupe); `sql/audit/07_*.sql`; D21, D34, D35, D80.
 
 ## 10. What happens when no feasible slot exists?
 
-Answer: The system must not invent a slot, relax a rule, or silently hide the problem. It creates an escalation record, tags the thread as escalated, records the reason in the audit log, and tells the driver honestly that no safe automatic outcome exists.
+**Answer.** The system does not invent a slot or relax a rule. It opens an escalation with a hand-off record (shipment facts, ETA, the transcript, a count of why each slot was rejected), tells the driver honestly that a coordinator will contact them, and marks the thread escalated. One open escalation per thread, never duplicates.
 
-Reason: The brief explicitly says “escalate rather than invent” and calls out no safe automatic decision as a human review case.
+**Reason.** "Escalate rather than invent" is the safe failure; a wrong slot costs more than a phone call.
 
-Trade-off: Some requests will be escalated more often than a purely auto-optimizing system would. That is the correct trade-off for safety and compliance.
+**Trade-off.** A delay surge makes a coordinator queue, which has not been load-tested.
 
-Evidence to produce: zero-feasible-slot scenario run and a clear escalation record with reason context.
-
-Status: Fixed.
+**Evidence.** `docs/SCENARIO_RUN.md` (Act 4, reason `NO_FEASIBLE_SLOT`); `test_no_feasible_slot_escalates_with_full_handoff_and_never_invents`; D40, D76.
 
 ## 11. What do we say when the preferred slot is not granted?
 
-Answer: We give a plain-language reason, not a vague refusal. The reason should be operationally truthful: slot was taken, slot was blocked or invalid, the load is not compatible, or the facility rule requires approval. We then either refresh alternatives or escalate with a case reference.
+**Answer.** Plainly and with a next step: "that slot is no longer available" with a refreshed list; or, if a coordinator rejects, a message that the slot is not possible and a person will follow up; or, if a coordinator proposes another slot, an accept or decline choice. Declining closes the hold and escalates. Reply text comes only from reviewed catalogue strings in English, Hindi and Telugu, with times and docks inserted by code.
 
-Reason: The brief requires the driver-facing response to be understandable and not to hide the reason behind a generic error.
+**Reason.** A model-written apology can promise things the system cannot do.
 
-Trade-off: More verbose responses and a larger number of explanation steps, but much higher trust and lower chance of “I accepted but it was never really available.”
+**Trade-off.** Replies are less fluent; Hindi and Telugu drafts still need native review.
 
-Evidence to produce: conversation-layer tests for refusal reasons and the scenario transcript output showing the response pattern.
-
-Status: Fixed.
+**Evidence.** `test_driver_declines_a_suggested_slot_escalates_and_frees_the_hold`, `test_accepting_an_expired_offer_refreshes_options`; D57, D70.
 
 ## 12. Which decisions require human approval or takeover?
 
-Answer: Human approval is required for any case where the engine should not decide alone: no feasible slot, facility rule restrictions such as last-new-start-time, contradictory or incomplete data, driver/shipment ambiguity that remains unresolved, safety-related issues, or out-of-scope cases such as penalties and compensation. The system always reports what has happened and what the ops team needs to do next.
+**Answer.** Confirming any slot (coordinator); confirming a start after 21:00 (planner); choosing a competing-request winner other than the ranking's (coordinator, with a reason); any dispute or penalty question; any safety word (accident, fire, medical, robbery; the bot replies 112 and escalates with no model involved); prompt-injection attempts (flagged, never sent to a model); two failed understandings; and a coordinator can take over any conversation, which pauses the bot.
 
-Reason: The brief’s “no autonomous safety decisions” and “escalate rather than invent” rules are explicit.
+**Reason.** Capacity, money and safety are not for a model to decide.
 
-Trade-off: It increases the load on operations staff during spikes, but it protects correctness and avoids unsafe commitments.
+**Trade-off.** Human load; see decision 10.
 
-Evidence to produce: escalation cases and the path from driver text to human handoff in the scenario run.
-
-Status: Fixed.
+**Evidence.** `test_safety_words_escalate_immediately_in_every_language`, `test_disputes_and_penalties_are_out_of_scope_and_escalated`, `test_prompt_injection_is_treated_as_data`; `backend/tests/test_permission_matrix.py`; D52, D68, D77.
 
 ## 13. What is the proof that the engine is safe under concurrency and retried requests?
 
-Answer: The concurrency proof comes from SQLite write transactions and the partial unique index on active appointments for a slot. The thread-based race test demonstrates one successful hold and one clean `SLOT_TAKEN` loser. The conversation rechecks availability before holding a previously shown option. Chat deduplication is limited to identical text in a short window; durable request-key idempotency and process-level races are not yet proven.
+**Answer.** `docs/INTEGRITY_PROOF.md`, produced by `bash demo.sh proof`: separate HTTP clients with separate connections hit the running API, then SQL checks the invariants. Result on the current code: **84 competing requests across five race types, 7 granted, 77 cleanly refused, 5xx errors 0, double bookings 0** (14 of 14 checks). The headline races are 10 and 50 simultaneous holds on one slot (exactly 1 winner each, 9 and 49 `SLOT_TAKEN`), 10 simultaneous approvals of one request (1 appointment), overlapping multi-hour windows, and approval racing the expiry sweeper. The proof also checks that the five partial unique indexes and the `tstzrange EXCLUDE` constraint exist.
 
-Reason: The brief demands a deterministic engine and a concurrency proof. A prompt cannot provide that proof.
+**Reason.** A prompt cannot prove integrity; constraints in PostgreSQL can.
 
-Trade-off: The code is more explicit and more mechanical than a natural-language-first approach, but that is exactly what makes the system safe under load.
+**Trade-off.** Proof covers the booking paths on one PostgreSQL instance; it is not a multi-region test.
 
-Evidence to produce: `tests/test_concurrency.py` and the Phase 6 replay. The current proof covers threads with independent connections, not separate processes; dedicated idempotency and retry tests remain open.
-
-Status: Fixed.
-
-## Decision summary
-
-The implemented design is intentionally conservative:
-- Ask for missing facts instead of guessing
-- Treat showing, holding, and confirming as distinct states
-- Use database-level constraints as the real integrity proof
-- Escalate when facts are contradictory, stale, or unsafe to decide alone
-- Prefer explainability and deterministic logic over “smart” prompt behavior
-
-This draft will be updated if the implementation forces a change, but the current working design follows the brief’s safety and determinism requirements.
+**Evidence.** `docs/INTEGRITY_PROOF.md`; `backend/tests/test_m4_integrity.py`; `backend/scripts/integrity_proof.py`; D33, D35.

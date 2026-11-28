@@ -5,6 +5,7 @@ inserted with ON CONFLICT DO NOTHING. Original text ids become the unique `code`
 Usage: python -m scripts.seed_reference /data/setuhaul_freight_operations.db
 """
 import asyncio
+import json
 import sqlite3
 import sys
 import uuid
@@ -14,6 +15,29 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import get_settings
+from app.core.db import Base
+from app.core.model_registry import import_all_models
+
+import_all_models()
+
+
+def model_defaults(table: str, present: set[str]) -> dict:
+    """Columns the models give a Python-side default (and the database does not): the loader writes plain SQL, so fill them
+    here. Without this a fresh database cannot be seeded as soon as a milestone adds a NOT NULL column."""
+    out: dict = {}
+    t = Base.metadata.tables.get(table)
+    if t is None:
+        return out
+    for col in t.columns:
+        if col.name in present or col.nullable or col.server_default is not None or col.default is None:
+            continue
+        d = col.default
+        val = d.arg(None) if getattr(d, "is_callable", False) else getattr(d, "arg", None)
+        if val is None:
+            continue
+        out[col.name] = json.dumps(val) if isinstance(val, (list, dict)) else val
+    return out
+
 
 NS = uuid.UUID("5e7a0a1c-3b1d-4c7e-9a55-0d0c5e7a0a1c")
 
@@ -136,8 +160,12 @@ async def main(sqlite_path: str) -> None:
                 out.setdefault("created_at", now)
                 out.setdefault("updated_at", now)
                 out["version"] = 1
+                extra = model_defaults(table, set(out))
+                jsonb = {c for c in extra if isinstance(extra[c], str) and extra[c][:1] in "[{" and
+                         "JSON" in type(Base.metadata.tables[table].columns[c].type).__name__.upper()}
+                out.update(extra)
                 cols = ", ".join(out)
-                params = ", ".join(f":{c}" for c in out)
+                params = ", ".join(f"CAST(:{c} AS jsonb)" if c in jsonb else f":{c}" for c in out)
                 await conn.execute(
                     text(f"INSERT INTO {table} ({cols}) VALUES ({params}) ON CONFLICT (id) DO NOTHING"), out
                 )

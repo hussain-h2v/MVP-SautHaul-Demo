@@ -43,6 +43,32 @@ The old Streamlit/SQLite prototype (`src/`, `tests/`, `scenarios/`, `sql/audit/`
 
 ---
 
+### Quick start (one command)
+
+```bash
+bash demo.sh
+```
+
+Needs only Docker. It creates `.env`, starts PostgreSQL and Redis, builds the images, runs the migrations, loads the reference data, demo users and the offline AI provider, starts the API, worker and web app, and prints the URLs and logins. Safe to re-run. Then `bash demo.sh proof` runs the concurrency proof and `bash demo.sh scenario` runs the scripted scenario that ends in one escalation (details in sections 3 and 4 below).
+
+### Library versions
+
+| Layer | Library | Version |
+|---|---|---|
+| Runtime | Python / Node.js / PostgreSQL / Redis | 3.12 / 22 / 16 / 7 (Docker images `python:3.12-slim`, `node:22-slim`, `postgres:16-alpine`, `redis:7-alpine`) |
+| API | FastAPI / Uvicorn / Pydantic / pydantic-settings | 0.115.6 / 0.34.0 / 2.10.4 / 2.7.1 |
+| Data | SQLAlchemy (async) / Alembic / asyncpg / psycopg | 2.0.36 / 1.14.0 / 0.30.0 / 3.2.3 |
+| Queue and cache | arq / redis-py | 0.26.3 / 5.2.1 |
+| AI | LangGraph / langgraph-checkpoint-postgres / LiteLLM | 0.2.60 / 2.0.13 / 1.57.4 |
+| Security | argon2-cffi / PyJWT / cryptography | 23.1.0 / 2.10.1 / 44.0.0 |
+| Observability | structlog / prometheus-client / OpenTelemetry / sentry-sdk | 24.4.0 / 0.21.1 / 1.29.0 / 2.19.2 |
+| Backend tests | pytest / pytest-asyncio / pytest-cov / ruff / mypy / locust | 8.3.4 / 0.25.1 / 6.0.0 / 0.8.4 / 1.14.0 / 2.32.5 |
+| Web | Next.js / React / TypeScript | 15.5.29 / 19.1.0 / 5.x |
+| Web UI | Tailwind CSS / next-intl / TanStack Query / Recharts / React Hook Form / Zod | 4.x / 4.15 / 5.107 / 3.11 / 7.92 / 4.6 |
+| Web tests | Vitest | 5.1 |
+
+Exact pins: `backend/requirements.txt`, `backend/requirements-dev.txt`, `frontend/package.json` and `frontend/package-lock.json`. The legacy Streamlit prototype's pins are in the root `requirements.txt`.
+
 ## 2. Prerequisites
 
 | Tool | Version | Notes |
@@ -464,7 +490,7 @@ Booking flow in brief: `place_hold` locks the slots in id order, creates a hold 
 | 5 Carrier portal | Fleet, assignment, tracker, notifications | Done |
 | 6 Coordinator portal | Inbox, decisions, escalations, takeover | Done |
 | 7 AI platform | Router, fallback, budgets, prompts, evals | Done |
-| 8 WhatsApp and agent | Webhook, templates, simulator, LangGraph assistant | In progress (agent and admin screens built and tested; final integration and commit pending) |
+| 8 WhatsApp and agent | Webhook, templates, simulator, LangGraph assistant | Done |
 | 9 Insights and optimiser | KPIs, charts, AI briefings, proposal-only optimiser, demo history | Done |
 | 10 Hardening and delivery | Load tests, end-to-end journeys, security review, runbook | Planned |
 
@@ -474,6 +500,12 @@ Known limits: ETAs are driver-declared (no live GPS); Hindi and Telugu strings n
 
 ## 17. Further documentation
 
+- [docs/SUBMISSION.md](docs/SUBMISSION.md): the academy submission answers
+- [docs/01_problem_definition_and_data_audit.md](docs/01_problem_definition_and_data_audit.md): problem definition and the data audit, each issue proved by a query in `sql/audit/`
+- [docs/02_decision_register.md](docs/02_decision_register.md): the 13 decisions with reasons and evidence
+- [docs/SCENARIO_RUN.md](docs/SCENARIO_RUN.md): scripted scenario that ends in one escalation (`bash demo.sh scenario`)
+- [docs/INTEGRITY_PROOF.md](docs/INTEGRITY_PROOF.md): concurrency proof, zero double bookings (`bash demo.sh proof`)
+- [docs/06_client_readout.md](docs/06_client_readout.md): one-page client readout (policy, limits, risks)
 - [docs/PLAN.md](docs/PLAN.md): milestone plan and status
 - [docs/DECISIONS.md](docs/DECISIONS.md): numbered architecture decisions
 - [docs/DATA_AUDIT.md](docs/DATA_AUDIT.md): audit of the source data

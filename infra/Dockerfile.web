@@ -1,0 +1,12 @@
+FROM node:22-slim
+
+WORKDIR /app
+
+COPY frontend/package.json frontend/package-lock.json* ./
+RUN npm install --legacy-peer-deps
+
+COPY frontend ./
+
+EXPOSE 2000
+
+CMD ["npm", "run", "dev"]

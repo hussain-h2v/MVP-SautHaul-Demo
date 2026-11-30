@@ -1,68 +1,30 @@
-# SetuHaul dispatch demo: client readout
+# SetuHaul dock scheduling: client readout
 
-## What this demo does
+**What it does.** A driver who will be late tells a WhatsApp assistant in English, Hindi or Telugu. The assistant works out which shipment, how late and why, records the new arrival time, and lists dock slots that really fit. If the driver picks one, the system holds it for 15 minutes and asks a coordinator to approve. Coordinators, warehouse planners, carriers and head office each work in their own web portal, and every change shows up for the others live.
 
-The demo helps a driver report a delay, identify the shipment, and see
-compatible dock times. It checks the current booking data before offering
-options. An option is not a booking: the system checks the slot again when the
-driver selects it, then records a hold or booking through the deterministic
-booking engine.
+## Policy (what the system will and will not do)
 
-If the driver has more than one active shipment, the system asks which one.
-If no safe compatible slot is available, or a situation needs human judgment,
-it records an escalation for operations instead of inventing an answer.
+- **AI explains and classifies; it never decides capacity.** Only the booking service creates, changes or releases a slot, and the database refuses a second booking of the same slot.
+- **Three states are never confused.** A slot shown is not reserved. A hold lasts 15 minutes and promises nothing. Only a coordinator's approval makes a booking, and the driver is told so in those words.
+- **A person decides** every booking, every override of the priority ranking (with a written reason), and every case involving safety, a dispute or a penalty. The assistant answers safety words with 112 and escalates, without asking any model.
+- **When no safe slot exists it escalates** with a full hand-off instead of inventing one or relaxing a rule (for example a chilled load and no refrigerated dock).
+- **Every action is audited**, and each portal shows a user only their own facility or carrier.
 
-## Operating policy
+## Limits (what it cannot know or do yet)
 
-- Capacity is decided by ordinary application rules and the database, not by
-  generated text.
-- A slot shown to a driver is not reserved. The state changes only when the
-  booking engine records a hold or confirmation.
-- Slot feasibility accounts for facility, dock and load compatibility,
-  availability, and configured operating rules.
-- Ambiguous shipment references are clarified. Stale choices are checked
-  again. Unsafe or unsupported cases are sent to a coordinator.
-- Each outcome is recorded so operations can inspect the booking, escalation,
-  and audit history.
+- **No live GPS.** Arrival times are what drivers declare; vague answers are marked low confidence and flagged for review.
+- **Tested on a small sample:** two facilities, nine docks, 21 shipments, plus generated history. The integrity proof (84 competing requests, zero double bookings) shows the rules hold; it is not a volume or load test, and none has been run.
+- **No real WhatsApp number or AI provider has been connected.** Everything ran on a built-in simulator and an offline model that classifies by keywords. Real-model accuracy on Indian-language messages is unmeasured.
+- **Hindi and Telugu wording is draft** and needs review by native speakers before drivers see it.
+- **Not built yet:** two-factor sign-in, password-reset email, outbound email, a security review and browser-driven end-to-end tests.
 
-## What the demo cannot know
+## Risks
 
-There is no live GPS connection. Arrival estimates come from the driver or the
-seeded snapshot; they can be late, incomplete, or wrong. A suggested time is
-therefore based on declared information, not a live view of the truck.
+1. **Coordinator queue in a delay surge.** Escalations and approvals are human steps; staffing, response targets and queue limits have not been measured. *Mitigation:* the live inbox ranks by urgency, soft locks prevent double work, and hold times can be tuned.
+2. **Wrong declared ETAs** lead to wrong options. *Mitigation:* source and confidence are stored; stale ETAs are flagged; a trusted tracking feed can replace declarations.
+3. **Model errors** misread a message. *Mitigation:* the model only classifies, deterministic parsers re-check every figure, replies come from reviewed text, and two failed attempts hand over to a person.
+4. **Provider outage or cost spike.** *Mitigation:* fallback chains, circuit breakers, budgets with alerts, a kill switch, and a full fall-back to fixed menus. Monitoring shows cost, latency and every call.
 
-The sample database contains only two facilities and a small set of loads and
-docks. It demonstrates the rules but does not prove performance at the expected
-production volume. The interface is a local demonstration, not a driver
-messaging deployment.
+## Before production
 
-## Open operational risk
-
-When capacity is unavailable or the information conflicts, the system hands
-the case to a person. That is safer than silently relaxing a rule, but a surge
-of delays could create a large coordinator queue. The demo has not measured
-coordinator staffing needs, response times, or queue service levels. Those
-should be tested with operations before launch.
-
-The recorded scenario ends with escalations and shows no conflicting
-allocations in that replay. These are evidence from a small snapshot run, not a
-guarantee about every live operating condition.
-
-## Production additions
-
-Before a production rollout, the team should:
-
-1. Connect the driver conversation to a WhatsApp Business webhook and handle
-   delivery retries with durable message identifiers.
-2. Move shared operational state from the local SQLite file to a managed
-   database such as PostgreSQL, using transactions and row-level locking or
-   equivalent constraints for competing bookings.
-3. Integrate trusted location and ETA sources if available, while retaining
-   the source and confidence for every estimate.
-4. Define coordinator queue ownership, staffing, response targets, and
-   escalation procedures for peak periods.
-5. Add operational monitoring, backup and recovery, access controls, and
-   end-to-end testing against realistic traffic and data.
-
-These are production requirements to validate, not capabilities claimed by
-this demo.
+Connect the WhatsApp Business webhook and approve the message templates; review Hindi and Telugu text; run load and failure tests at real volume; define coordinator staffing and service levels; add a trusted location feed; complete the security review, backups and monitoring; then pilot at one facility.
